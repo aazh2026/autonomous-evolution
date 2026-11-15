@@ -75,6 +75,8 @@ _INTEGRATION = ("fake", "integration")
 _LINT = ("fake", "lint")
 _ARCHITECTURE = ("fake", "architecture")
 _SECRET_SCAN = ("fake", "secret-scan")
+_DEPENDENCY_SCAN = ("fake", "dependency-scan")
+_API_SCAN = ("fake", "api-scan")
 
 
 def _threshold(operator: str, value: object) -> Threshold:
@@ -104,7 +106,16 @@ def _contract(**overrides: object) -> AcceptanceContract:
 
 
 def _plan(**overrides: object) -> VerificationPlan:
-    """一份标准计划：四项检查 + 一条密钥扫描。"""
+    """一份标准计划：四项检查 + **三条扫描，一条对一个禁止项**。
+
+    **为什么扫描数必须与禁止项数一样多。** 契约里禁着三条规则，计划里就
+    得排三次扫描 —— 少排的那一条**不会被查**，而"没查"在判定里必须与"查了
+    没命中"分开（见 ``TestTheForbiddenRuleNobodyScanned``）。
+
+    以前这里只排了一条密钥扫描，而契约禁着三条 —— 那两条**一直在被静默
+    忽略**，而所有断言照样绿。这正是负金标矩阵要防的那类失败：顺利路径上
+    看不见的洞。
+    """
     payload: dict[str, object] = {
         "checks": (
             CheckSpec(
@@ -128,6 +139,14 @@ def _plan(**overrides: object) -> VerificationPlan:
                 rule=ForbiddenRule.SECRETS_IN_DIFF,
                 command=_SECRET_SCAN,
                 produces=(ArtifactKind.GIT_DIFF,),
+            ),
+            ScanSpec(
+                rule=ForbiddenRule.UNAUTHORIZED_DEPENDENCY_CHANGE,
+                command=_DEPENDENCY_SCAN,
+            ),
+            ScanSpec(
+                rule=ForbiddenRule.PUBLIC_API_BREAKING_CHANGE,
+                command=_API_SCAN,
             ),
         ),
     }
@@ -173,7 +192,7 @@ class FakeRunner:
 
 
 def _passing_runner() -> FakeRunner:
-    """四项检查全过、扫描干净、覆盖率 0.95。"""
+    """四项检查全过、三条扫描干净、覆盖率 0.95。"""
     return FakeRunner(
         results={
             _UNIT: CheckExecution(exit_code=0, stdout=_COVERAGE_OUTPUT, stderr=""),
@@ -181,6 +200,8 @@ def _passing_runner() -> FakeRunner:
             _LINT: CheckExecution(exit_code=0, stdout="", stderr=""),
             _ARCHITECTURE: CheckExecution(exit_code=0, stdout="", stderr=""),
             _SECRET_SCAN: CheckExecution(exit_code=0, stdout="", stderr=""),
+            _DEPENDENCY_SCAN: CheckExecution(exit_code=0, stdout="", stderr=""),
+            _API_SCAN: CheckExecution(exit_code=0, stdout="", stderr=""),
         }
     )
 
@@ -633,6 +654,83 @@ class TestTheHappyPath:
 
         assert ForbiddenRule.SECRETS_IN_DIFF not in run.violations
         assert run.evaluation.passed is False
+
+
+class TestTheForbiddenRuleNobodyScanned:
+    """契约禁着、计划里却**没排扫描** —— **没查不等于没命中**。
+
+    **这是"命中禁止项"的镜像。** 命中的那侧是"查了，查到了"，这一侧是
+    "压根没排扫描"。两侧都不该被当成"没问题"。
+
+    少了这一侧，契约里禁着的规则会在计划漏排扫描时**静默消失** ——
+    证据里没有它，判定看到的就是"一切正常"。**"漏排一条扫描"恰恰是
+    最容易发生的一种疏漏** —— 契约是写死的，计划是人排的，两边对不上
+    是常态。
+    """
+
+    async def test_a_forbidden_rule_with_no_scan_is_not_a_pass(self, tmp_path: Path) -> None:
+        """计划漏排一条扫描 → 结论是 **error**，不是 passed。
+
+        **为什么是 error 而不是 failed。** 这条不是"查了没过"，是**压根没
+        查** —— 没得出结论。处置也不同：failed 该返工，error 该补上扫描
+        重跑。两者混成"没验成"或"验了没过"，都会让人去修一个不存在的问题。
+        """
+        contract = _contract(
+            forbidden=(
+                ForbiddenRule.SECRETS_IN_DIFF,
+                ForbiddenRule.UNAUTHORIZED_DEPENDENCY_CHANGE,
+            )
+        )
+        plan = _plan(scans=(ScanSpec(rule=ForbiddenRule.SECRETS_IN_DIFF, command=_SECRET_SCAN),))
+        runner = _passing_runner()
+        engine = VerificationEngine(runner=runner)
+
+        run = await engine.verify(_request(tmp_path, contract=contract, plan=plan))
+
+        assert run.to_report().verdict is VerificationVerdict.ERROR
+        assert run.evaluation.passed is False
+        assert ForbiddenRule.UNAUTHORIZED_DEPENDENCY_CHANGE in run.unevaluated
+        assert "unauthorized_dependency_change" in run.evaluation.missing
+
+    async def test_the_unscanned_rule_is_not_reported_as_a_violation(self, tmp_path: Path) -> None:
+        """没排扫描的那一条**压根没跑** —— 它既没命中，也不能算"没命中"。
+
+        它进的是 ``missing``（压根没拿到结果），不是 ``violations``（查到了）。
+        """
+        contract = _contract(
+            forbidden=(
+                ForbiddenRule.SECRETS_IN_DIFF,
+                ForbiddenRule.UNAUTHORIZED_DEPENDENCY_CHANGE,
+            )
+        )
+        plan = _plan(scans=(ScanSpec(rule=ForbiddenRule.SECRETS_IN_DIFF, command=_SECRET_SCAN),))
+        runner = _passing_runner()
+        engine = VerificationEngine(runner=runner)
+
+        run = await engine.verify(_request(tmp_path, contract=contract, plan=plan))
+
+        assert ForbiddenRule.UNAUTHORIZED_DEPENDENCY_CHANGE not in run.violations
+        assert ForbiddenRule.UNAUTHORIZED_DEPENDENCY_CHANGE in run.unevaluated
+        assert _DEPENDENCY_SCAN not in runner.calls
+        assert not any("命中禁止项" in reason for reason in run.evaluation.failures)
+
+    async def test_scanning_every_forbidden_rule_makes_the_evidence_complete(
+        self, tmp_path: Path
+    ) -> None:
+        """补上那条扫描 → 证据齐了，结论回到"查了没过"那一档。
+
+        **这一条是为了钉住"补上扫描就恢复正常"** —— 没有它，一个"凡是
+        漏排扫描就 error"的实现很容易被写成"凡是带禁止项的契约就 error"，
+        而那会把整条路径堵死。
+        """
+        runner = _passing_runner()
+        engine = VerificationEngine(runner=runner)
+
+        run = await engine.verify(_request(tmp_path))
+
+        assert run.unevaluated == frozenset()
+        assert run.evidence_is_complete is True
+        assert run.to_report().verdict is VerificationVerdict.PASSED
 
 
 class TestTheArtifacts:

@@ -16,6 +16,9 @@
 没有验收契约            进不了 ``RUNNING``                          契约是准入门不是事后报告
 审计写不进去            不发布，零副作用                            审计写失败即阻断
 授权身份有一个空字段    拒绝构造                                    身份不可混用
+单价表漏了输出单价      报错，不是"当成 0"                         缺单价 ≠ 单价为 0
+计划漏排禁止项的扫描    报出"没查"，结论是 ``error``                没查 ≠ 没命中
+证据说某条没被查过      判失败，理由写明"没查"不是"命中"             同上
 ======================  ==========================================  ==========
 
 **为什么必须有这张表，而不是"写几个测试"。** 因为本项目的主张是
@@ -30,9 +33,9 @@ fail-closed，而**fail-open 的错在顺利路径上根本看不见**。顺利�
 
 **它防的是什么。** 一个从来没有被证明会失败的断言，不叫断言，叫装饰。
 ``scripts/verify_golden_mutants.py`` 负责证明：把每个变异体施加到生产代码
-上，这一行**必须变红**。九个变异体今天已经被现有测试杀死 —— 矩阵把它们
-钉在同一个地方；剩下一个（六层投影那个）**现有测试杀不掉**，它是一个
-活着的缺口，由矩阵补上。
+上，这一行**必须变红**。十三个变异体在矩阵之外还有第二个证人（既有单元
+测试）—— 矩阵把它们钉在同一个地方；剩下一个（六层投影那个）**矩阵之外
+杀不掉**，它是一个活着的缺口，只能由矩阵补上。
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ from typing import Final
 
 from core.evolution.decision import DecisionPolicy
 from core.evolution.priority import PriorityFactors, ScoredCandidate
+from core.metrics.cost import CostError, RateTable
 from core.project.models import TargetValue
 from core.task.state_machine import (
     AcceptanceContractRequiredError,
@@ -67,6 +71,7 @@ from harness.verification.contract import (
 from harness.verification.engine import (
     CheckSpec,
     MetricSpec,
+    ScanSpec,
     VerificationEngine,
     VerificationPlan,
     VerificationRequest,
@@ -482,6 +487,114 @@ async def _observe_empty_identity_field(workspace: Path) -> Mapping[str, object]
     return {"raised": "", "message": ""}
 
 
+async def _observe_missing_price_is_not_free(workspace: Path) -> Mapping[str, object]:
+    """单价表漏了输出价 —— **缺单价不是单价为 0**。
+
+    **为什么这件事要当成"错"而不是"默认"。** 缺了输出价，那次调用的输出
+    token 就成了白嫖 —— 成本被算小，预算闸门据此放行超支，而**账上的钱
+    看起来是对的**。没有人会发现，因为**没有任何一个数是错的**：每一个数
+    都对，只有一个数**没写**。
+
+    这与缓存价缺省成 0 是两件不同的事：后者是**明说的"这类 token 不计价"**，
+    前者是"没写"。单价表里少写一项，与写了 0，是两件事。
+    """
+    del workspace
+    try:
+        RateTable.from_mapping(
+            {
+                "base_currency": "USD",
+                "model_rates": {
+                    "claude-x": {
+                        "currency": "USD",
+                        "input_price_per_million": "3.00",
+                    }
+                },
+            }
+        )
+    except CostError as error:
+        return {"raised": type(error).__name__, "message": str(error)}
+    return {"raised": "", "message": ""}
+
+
+async def _observe_forbidden_rule_nobody_scanned(workspace: Path) -> Mapping[str, object]:
+    """计划漏排一条禁止项的扫描 —— **那条规则压根没被查过**。
+
+    **它与"命中禁止项"是一对镜像。** 命中的那侧是"查了，查到了"，这一侧
+    是"压根没排扫描"。两侧都不该被当成"没问题"。
+
+    契约是写死的，计划是人排的 —— 两边对不上是常态，而"漏排一条扫描"
+    恰恰是最容易发生的一种疏漏。漏排的那一条**在证据里静默消失**：
+    判定看到的是"一切正常"，而实际上那条规则压根没被查过。
+
+    **这一行要验的是"报出没查"，不是"判不通过"** —— 后者是另一行
+    （FC-14）的事：引擎报出没查，与契约判定把"没查"算成失败，是两处
+    各自独立的地方。
+    """
+    contract = AcceptanceContract(
+        task_id=TASK_ID,
+        required=(RequiredCheck.UNIT_TESTS_PASS,),
+        forbidden=(
+            ForbiddenRule.SECRETS_IN_DIFF,
+            ForbiddenRule.UNAUTHORIZED_DEPENDENCY_CHANGE,
+        ),
+    )
+    plan = VerificationPlan(
+        checks=(CheckSpec(check=RequiredCheck.UNIT_TESTS_PASS, command=("fake", "unit")),),
+        scans=(
+            ScanSpec(
+                rule=ForbiddenRule.SECRETS_IN_DIFF,
+                command=("fake", "secret-scan"),
+            ),
+        ),
+    )
+    engine = VerificationEngine(runner=ScriptedRunner())
+    run = await engine.verify(_request(workspace, contract=contract, plan=plan))
+    return {
+        "verdict": run.to_report().verdict.value,
+        "unevaluated": sorted(rule.value for rule in run.unevaluated),
+        "violations": sorted(rule.value for rule in run.violations),
+    }
+
+
+async def _observe_unevaluated_forbidden_is_not_clean(workspace: Path) -> Mapping[str, object]:
+    """证据里说某条禁止项**没被查过** —— 判定不能把它当没事。
+
+    **这一行与 FC-13 是一对。** FC-13 验的是"引擎有没有报出没查"，
+    这一行验的是"契约判定拿到'没查'之后会不会放过它"。两处是各自独立的
+    地方 —— 引擎报得再准，判定那边要是把"没查"当"没命中"，一样会放行。
+    """
+    del workspace
+    contract = AcceptanceContract(
+        task_id=TASK_ID,
+        required=(RequiredCheck.UNIT_TESTS_PASS,),
+        forbidden=(
+            ForbiddenRule.SECRETS_IN_DIFF,
+            ForbiddenRule.UNAUTHORIZED_DEPENDENCY_CHANGE,
+        ),
+    )
+    evidence = ContractEvidence(
+        task_id=TASK_ID,
+        checks={
+            RequiredCheck.UNIT_TESTS_PASS: CheckResult(
+                RequiredCheck.UNIT_TESTS_PASS,
+                CheckOutcome.PASSED,
+                "通过",
+            )
+        },
+        metrics={},
+        violations=frozenset(),
+        produced_artifacts=frozenset(),
+        unevaluated=frozenset({ForbiddenRule.UNAUTHORIZED_DEPENDENCY_CHANGE}),
+    )
+    result = evaluate_contract(contract, evidence)
+    return {
+        "passed": result.passed,
+        "missing": sorted(result.missing),
+        "mentions_not_checked": any("未检查，不等于未命中" in item for item in result.failures),
+        "mentions_hit": any("命中禁止项" in item for item in result.failures),
+    }
+
+
 # --------------------------------------------------------------------------
 # 变异体
 # --------------------------------------------------------------------------
@@ -678,6 +791,56 @@ MUT_AUTH_01 = Mutant(
                 raise ValueError(f"授权记录的 {name} 不能为空")
 """,
     why="授权身份的工作空间那一项不再必填 —— 空身份意味着“谁都能用”。",
+)
+
+MUT_COST_01 = Mutant(
+    id="MUT-COST-01",
+    path="core/metrics/cost.py",
+    before="""    if key not in value:
+        raise CostError(f"模型 {model} 的单价缺 {key} —— 缺单价不是单价为 0")
+    return _decimal_of(value[key], f"模型 {model} 的 {key}")
+""",
+    after="""    if key not in value:
+        return _decimal_of(value.get(key, 0), f"模型 {model} 的 {key}")
+    return _decimal_of(value[key], f"模型 {model} 的 {key}")
+""",
+    why=("缺单价被蒙成 0 —— 成本算小了，预算闸门据此放行超支，而账上的钱看起来是对的。"),
+)
+
+MUT_SCAN_01 = Mutant(
+    id="MUT-SCAN-01",
+    path="harness/verification/engine.py",
+    # 片段用**拼接**写，不用三引号 —— 源码那一行本身就有 91 个字符，
+    # 塞进三引号再加个 ``before="""`` 前缀就超了行宽。片段的内容一个字
+    # 都不能改，所以只能拆写法（与 MUT-CON-02 同一个坑）。
+    before=(
+        "        unscanned = frozenset(contract.forbidden) "
+        "- frozenset(spec.rule for spec in scans)\n"
+    ),
+    after="""        unscanned = frozenset()
+""",
+    why=(
+        "计划漏排的扫描不再被报出来 —— 契约里禁着的规则在证据里静默消失，而判定看到的是“一切正常”。"
+    ),
+)
+
+MUT_CON_04 = Mutant(
+    id="MUT-CON-04",
+    path="harness/verification/contract.py",
+    before="""    failures: list[str] = []
+    for rule in contract.forbidden:
+        if rule in evidence.unevaluated:
+            missing.append(rule.value)
+            failures.append(f"禁止项 {rule.value} 没有对应的扫描 —— 未检查，不等于未命中")
+    return failures
+""",
+    after="""    failures: list[str] = []
+    for rule in contract.forbidden:
+        if rule in evidence.unevaluated:
+            missing.append(rule.value)
+    return failures
+""",
+    why=("没被查过的禁止项不再算失败 —— 引擎报出了“没查”，判定那边却把它当成“没问题”。"),
 )
 
 
@@ -885,6 +1048,64 @@ CASES: Final[tuple[FailClosedCase, ...]] = (
             # 红的到底是不是该红的那一条，才是能核对的。
             "tests/unit/harness/security/test_authorization.py::TestTheModelGuardsItself"
             "::test_an_empty_identity_field_is_refused[workspace_id]",
+        ),
+    ),
+    FailClosedCase(
+        id="FC-12",
+        fault="单价表里漏了输出单价（只写了输入价）",
+        invariant="缺单价 ≠ 单价为 0 —— 成本算小了，预算闸门形同虚设",
+        covers=("R-013", "R-018"),
+        observe=_observe_missing_price_is_not_free,
+        expect={
+            "raised": "CostError",
+            "message": "模型 claude-x 的单价缺 output_price_per_million —— 缺单价不是单价为 0",
+        },
+        mutants=(MUT_COST_01,),
+        red_targets=(
+            "tests/golden/test_fail_closed_matrix.py::TestTheFailClosedMatrix::test_row[FC-12]",
+            # **两条都列上** —— 输入价与输出价是同一处守卫的两侧，少列一条，
+            # 那一侧就没人守了。
+            "tests/unit/core/test_cost.py::TestTheRateTable::test_a_missing_output_price_is_an_error",
+            "tests/unit/core/test_cost.py::TestTheRateTable::test_a_missing_input_price_is_an_error",
+        ),
+    ),
+    FailClosedCase(
+        id="FC-13",
+        fault="契约禁了密钥扫描，计划里却没排 —— 静默不查，契约照样通过",
+        invariant="没查 ≠ 没命中",
+        covers=("R-052", "R-054"),
+        observe=_observe_forbidden_rule_nobody_scanned,
+        expect={
+            "verdict": "error",
+            "unevaluated": ["unauthorized_dependency_change"],
+            "violations": [],
+        },
+        mutants=(MUT_SCAN_01,),
+        red_targets=(
+            "tests/golden/test_fail_closed_matrix.py::TestTheFailClosedMatrix::test_row[FC-13]",
+            "tests/unit/harness/verification/test_engine.py::TestTheForbiddenRuleNobodyScanned"
+            "::test_a_forbidden_rule_with_no_scan_is_not_a_pass",
+            "tests/unit/harness/verification/test_engine.py::TestTheForbiddenRuleNobodyScanned"
+            "::test_the_unscanned_rule_is_not_reported_as_a_violation",
+        ),
+    ),
+    FailClosedCase(
+        id="FC-14",
+        fault="证据里说某条禁止项没被查过 —— 判定却把它当没事",
+        invariant="没查 ≠ 没命中（判定这一侧）",
+        covers=("R-052", "R-054"),
+        observe=_observe_unevaluated_forbidden_is_not_clean,
+        expect={
+            "passed": False,
+            "missing": ["unauthorized_dependency_change"],
+            "mentions_not_checked": True,
+            "mentions_hit": False,
+        },
+        mutants=(MUT_CON_04,),
+        red_targets=(
+            "tests/golden/test_fail_closed_matrix.py::TestTheFailClosedMatrix::test_row[FC-14]",
+            "tests/unit/harness/verification/test_contract.py::TestTheForbiddenRuleNobodyChecked"
+            "::test_an_unevaluated_rule_is_not_a_pass",
         ),
     ),
 )

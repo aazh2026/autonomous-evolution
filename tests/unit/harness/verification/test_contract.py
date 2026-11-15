@@ -313,6 +313,79 @@ class TestTheForbiddenRulesAreOneShot:
 
         assert result.passed is True
 
+
+class TestTheForbiddenRuleNobodyChecked:
+    """契约禁着、这次却**没查**的禁止项 —— **没查不等于没命中**。
+
+    **这一组与 :class:`TestTheForbiddenRulesAreOneShot` 是一对镜像。**
+    命中的那侧是"查了，查到了"；这一侧是"压根没查"。两侧都不该被当成
+    "没问题"。
+
+    少了这一侧，契约里禁着的规则会在计划漏排扫描时**静默消失** ——
+    证据里没有它，判定看到的就是"一切正常"，而实际上那条规则压根没被
+    查过。**"漏排一条扫描"是最容易发生的一种疏漏。**
+    """
+
+    def test_an_unevaluated_rule_is_not_a_pass(self) -> None:
+        """没查的禁止项 —— 判不通过，且理由要说清是"没查"而不是"命中"。"""
+        contract = _contract()
+        evidence = ContractEvidence(
+            task_id=TASK_ID,
+            checks=_all_passed(),
+            metrics={_COVERAGE_METRIC: _GOOD_COVERAGE},
+            violations=frozenset(),
+            produced_artifacts=_ALL_ARTIFACTS,
+            unevaluated=frozenset({ForbiddenRule.UNAUTHORIZED_DEPENDENCY_CHANGE}),
+        )
+
+        result = evaluate_contract(contract, evidence)
+
+        assert result.passed is False
+        assert "unauthorized_dependency_change" in result.missing
+        assert any("未检查，不等于未命中" in reason for reason in result.failures)
+
+    def test_an_unevaluated_rule_is_not_reported_as_a_violation(self) -> None:
+        """没查过的规则**不算命中** —— 它压根没被查过。
+
+        反过来同样成立：它也不能算"没命中"。它进的是 ``missing``
+        （压根没拿到结果），不是 ``violations``（查到了）。
+        """
+        contract = _contract()
+        evidence = ContractEvidence(
+            task_id=TASK_ID,
+            checks=_all_passed(),
+            metrics={_COVERAGE_METRIC: _GOOD_COVERAGE},
+            violations=frozenset(),
+            produced_artifacts=_ALL_ARTIFACTS,
+            unevaluated=frozenset({ForbiddenRule.PUBLIC_API_BREAKING_CHANGE}),
+        )
+
+        result = evaluate_contract(contract, evidence)
+
+        assert not any("命中禁止项" in reason for reason in result.failures)
+        assert "public_api_breaking_change" in result.missing
+
+    def test_a_rule_that_was_scanned_and_not_hit_is_not_unevaluated(self) -> None:
+        """查了没命中 —— 那是"没问题"，不该混进"没查"里。
+
+        两侧混在一起会让"没排扫描"这件事被稀释：一堆"查了没命中"的规则
+        混在里面，就看不出哪一条压根没查。
+        """
+        contract = _contract(forbidden=(ForbiddenRule.SECRETS_IN_DIFF,))
+        evidence = ContractEvidence(
+            task_id=TASK_ID,
+            checks=_all_passed(),
+            metrics={_COVERAGE_METRIC: _GOOD_COVERAGE},
+            violations=frozenset(),
+            produced_artifacts=_ALL_ARTIFACTS,
+            unevaluated=frozenset(),
+        )
+
+        result = evaluate_contract(contract, evidence)
+
+        assert result.passed is True
+        assert result.missing == ()
+
     def test_the_veto_is_not_measured_by_a_score(self) -> None:
         """判定是"与"逻辑，不是计分 —— 三项通过抵不掉一项命中。"""
         checks = _all_passed()

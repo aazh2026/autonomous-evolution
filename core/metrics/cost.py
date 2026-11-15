@@ -315,6 +315,22 @@ def _decimal_of(value: object, what: str) -> Decimal:
     raise CostError(f"{what} 的类型不对：{type(value).__name__}")
 
 
+def _required_price_of(value: Mapping[str, object], key: str, model: str) -> Decimal:
+    """读一个**必填**的单价 —— **缺了就报错，不蒙成 0**。
+
+    **为什么输入价与输出价不能缺省，而缓存价可以。** 缓存价缺省成 0 是
+    "这类 token 不计价"，那是一个**明说的选择**（见 :meth:`RateTable.from_mapping`
+    的说明）；输入价与输出价缺省成 0 是"这个模型的 token 白嫖" —— 成本于是
+    被低估，预算闸门据此放行超支，而没有人会发现。
+
+    **缺了就是缺了。** 单价表里少写一项，与写了 0 是两件不同的事：后者是
+    明说的"不计价"，前者是没写。
+    """
+    if key not in value:
+        raise CostError(f"模型 {model} 的单价缺 {key} —— 缺单价不是单价为 0")
+    return _decimal_of(value[key], f"模型 {model} 的 {key}")
+
+
 def _model_rate(model: str, value: Mapping[str, object]) -> ModelRate:
     """从一份映射读出一个模型的单价。"""
     currency = value.get("currency")
@@ -323,12 +339,8 @@ def _model_rate(model: str, value: Mapping[str, object]) -> ModelRate:
     return ModelRate(
         model=model,
         currency=currency,
-        input_price_per_million=_decimal_of(
-            value.get("input_price_per_million", 0), f"模型 {model} 的输入单价"
-        ),
-        output_price_per_million=_decimal_of(
-            value.get("output_price_per_million", 0), f"模型 {model} 的输出单价"
-        ),
+        input_price_per_million=_required_price_of(value, "input_price_per_million", model),
+        output_price_per_million=_required_price_of(value, "output_price_per_million", model),
         cache_read_price_per_million=_decimal_of(
             value.get("cache_read_price_per_million", 0), f"模型 {model} 的缓存读单价"
         ),

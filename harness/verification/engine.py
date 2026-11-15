@@ -506,6 +506,8 @@ class VerificationRun:
     #: 这次验证**本该**覆盖哪些必检项。缺了它就分不清"这项没跑"与
     #: "这项本来就不用跑"。
     required: tuple[RequiredCheck, ...] = ()
+    #: 契约要求查、但这次**没有对应扫描**的禁止项。
+    unevaluated: frozenset[ForbiddenRule] = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "checks", MappingProxyType(dict(self.checks)))
@@ -529,12 +531,16 @@ class VerificationRun:
         阈值实测值读不到**不**算"不齐"：检查跑完了、有明确结论，只是那个
         数字没抠出来 —— 那是"验收口径没被证明满足"，判 ``FAILED``，
         理由里会写明是哪条阈值没有实测值。
+
+        禁止项**没查**也不算"齐"：契约禁了某条规则、而这次没有对应的扫描，
+        那条规则就**压根没被查过** —— 与"查了没命中"是两件事。没查过的规则
+        换不来一个"通过"：那正是"计划漏排一条扫描"会静默放行的那种情形。
         """
         for check in self.required:
             result = self.checks.get(check)
             if result is None or result.outcome is CheckOutcome.ERROR:
                 return False
-        return True
+        return not self.unevaluated
 
     def to_report(self) -> VerificationReport:
         """转成领域层的结论。
@@ -578,6 +584,10 @@ class VerificationRun:
         单独一个方法，是为了让"证据长什么样"只有一处定义 —— 判定函数
         (``evaluate_contract``）与结论构造 (``to_report``) 读的是同一份东西，
         不可能一个按通过算、另一个按失败算。
+
+        **"没查"的禁止项必须一起带走。** 漏了 :attr:`unevaluated`，这份
+        证据就会说"契约禁着的规则一条都没命中" —— 而真相是其中一条压根
+        没被查过。判定读到的是一份比事实更漂亮的证据。
         """
         return ContractEvidence(
             task_id=self.task_id,
@@ -585,6 +595,7 @@ class VerificationRun:
             metrics=self.metrics,
             violations=self.violations,
             produced_artifacts=self.artifacts,
+            unevaluated=self.unevaluated,
         )
 
 
@@ -613,6 +624,11 @@ class VerificationEngine:
 
         specs = [spec for spec in plan.checks if spec.check in contract.required]
         scans = [spec for spec in plan.scans if spec.rule in contract.forbidden]
+        # 契约禁了、计划里却没排扫描的禁止项 —— **没查不等于没命中**。
+        #
+        # 少算这一项，契约里禁着的规则就会在计划漏排扫描时**静默消失**：
+        # 证据里没有它，判定看到的就是"一切正常"。
+        unscanned = frozenset(contract.forbidden) - frozenset(spec.rule for spec in scans)
 
         home = Path(tempfile.mkdtemp(prefix="ases-verify-"))
         try:
@@ -632,6 +648,7 @@ class VerificationEngine:
                 metrics=metrics,
                 violations=violations,
                 produced_artifacts=artifacts,
+                unevaluated=unscanned,
             )
             evaluation = evaluate_contract(contract, evidence)
 
@@ -644,6 +661,7 @@ class VerificationEngine:
                 evaluation=evaluation,
                 traces=traces,
                 required=contract.required,
+                unevaluated=unscanned,
             )
         finally:
             # 临时 HOME 用完就删 —— 它只是一次性缓存目录，留着只会慢慢攒出

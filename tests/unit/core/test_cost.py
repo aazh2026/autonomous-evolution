@@ -252,6 +252,59 @@ class TestTheRateTable:
         assert rate.cache_read_price_per_million == Decimal(0)
         assert rate.cache_write_price_per_million == Decimal(0)
 
+    def test_a_missing_output_price_is_an_error(self) -> None:
+        """**缺单价不是单价为 0。**
+
+        单价表里漏写输出价，成本于是按"只有输入价"算 —— **算出来的钱偏小**，
+        而预算闸门是照着这个偏小的数放行的。超支了也没人喊：账上的钱看起来
+        就是对的。
+
+        与缓存价缺省成 0 的区别在于：后者是**明说的"这类 token 不计价"**，
+        前者是"没写"。
+        """
+        with pytest.raises(CostError, match="缺单价不是单价为 0"):
+            RateTable.from_mapping(
+                {
+                    "base_currency": "USD",
+                    "model_rates": {
+                        "m": {
+                            "currency": "USD",
+                            "input_price_per_million": "3.00",
+                        }
+                    },
+                }
+            )
+
+    def test_a_missing_input_price_is_an_error(self) -> None:
+        """输入价同样是必填 —— 少了它，那次调用就成"白嫖"的了。"""
+        with pytest.raises(CostError, match="缺 input_price_per_million"):
+            RateTable.from_mapping(
+                {
+                    "base_currency": "USD",
+                    "model_rates": {
+                        "m": {
+                            "currency": "USD",
+                            "output_price_per_million": "15.00",
+                        }
+                    },
+                }
+            )
+
+    def test_the_error_says_which_model_is_missing_the_price(self) -> None:
+        """报错要指名道姓 —— 单价表里几十个模型，指不出是哪一个就等于没报。"""
+        with pytest.raises(CostError, match="模型 claude-x 的单价缺 output_price_per_million"):
+            RateTable.from_mapping(
+                {
+                    "base_currency": "USD",
+                    "model_rates": {
+                        "claude-x": {
+                            "currency": "USD",
+                            "input_price_per_million": "3.00",
+                        }
+                    },
+                }
+            )
+
 
 class TestTheConverter:
     """换算器 —— **三处走的都是这一个**。"""

@@ -329,6 +329,12 @@ class ContractEvidence:
     violations: frozenset[ForbiddenRule] = frozenset()
     #: 实际产出的产物。
     produced_artifacts: frozenset[ArtifactKind] = frozenset()
+    #: 契约要求查、但这次**没有对应扫描**的禁止项。
+    #:
+    #: **"没查"与"查了没命中"是两件事。** 少了这一项，契约里禁着的规则
+    #: 会在计划漏排扫描时**静默消失** —— 证据里没有它，判定看到的就是
+    #: "一切正常"，而实际上那条规则压根没被查过。
+    unevaluated: frozenset[ForbiddenRule] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,6 +378,7 @@ def evaluate_contract(
     failures.extend(_missing_required(contract, evidence, missing))
     failures.extend(_unsatisfied_thresholds(contract, evidence, missing))
     failures.extend(_missing_artifacts(contract, evidence, missing))
+    failures.extend(_unevaluated_forbidden(contract, evidence, missing))
     failures.extend(_hit_forbidden(contract, evidence))
 
     return ContractEvaluation(
@@ -446,6 +453,25 @@ def _hit_forbidden(
     if not hit:
         return []
     return [f"命中禁止项：{'、'.join(hit)}"]
+
+
+def _unevaluated_forbidden(
+    contract: AcceptanceContract,
+    evidence: ContractEvidence,
+    missing: list[str],
+) -> list[str]:
+    """契约禁了、这次却没查的禁止项 —— **没查不等于没命中**。
+
+    **它与"命中禁止项"是一对镜像。** 命中的那侧是"查了，查到了"，这一侧是
+    "压根没查"；两者都不该被当成"没问题"。缺了这条通道，契约里禁着的规则
+    会在计划漏排扫描时**静默消失** —— 而"没排扫描"是最容易发生的一种疏漏。
+    """
+    failures: list[str] = []
+    for rule in contract.forbidden:
+        if rule in evidence.unevaluated:
+            missing.append(rule.value)
+            failures.append(f"禁止项 {rule.value} 没有对应的扫描 —— 未检查，不等于未命中")
+    return failures
 
 
 __all__ = [
